@@ -345,6 +345,89 @@ test_core_stacktrace_from_gdb_limit(void)
     sr_core_stacktrace_free(core_stacktrace);
 }
 
+static size_t
+count_frames(struct sr_core_thread *thread)
+{
+    size_t frames = 0;
+
+    for (struct sr_core_frame *frame = thread->frames; NULL != frame; frame = frame->next)
+    {
+        frames++;
+    }
+
+    return frames;
+}
+
+static struct sr_core_stacktrace *
+parse_dumped_core(char const *dump_core_arg)
+{
+    g_autoptr(GString) coredump_path = NULL;
+    g_autofree char *error_msg = NULL;
+    struct sr_core_stacktrace *core_stacktrace;
+
+    coredump_path = run_and_get_stdout((char const *[]) {
+        dump_core_program,
+        dump_core_arg,
+        NULL,
+    });
+
+    g_assert_nonnull(coredump_path);
+    if (0 == coredump_path->len)
+    {
+        return NULL;
+    }
+
+    core_stacktrace = sr_parse_coredump(coredump_path->str, dump_core_program, &error_msg);
+    unlink(coredump_path->str);
+
+    g_assert_cmpstr(error_msg, ==, NULL);
+    g_assert_nonnull(core_stacktrace);
+    g_assert_nonnull(core_stacktrace->threads);
+
+    return core_stacktrace;
+}
+
+static void
+test_core_stacktrace_from_core_limit(void)
+{
+    struct sr_core_stacktrace *core_stacktrace;
+    struct sr_core_frame *frame;
+
+    core_stacktrace = parse_dumped_core("1000");
+    g_assert_nonnull(core_stacktrace);
+
+    g_assert_cmpuint(count_frames(core_stacktrace->threads), ==, CORE_STACKTRACE_FRAME_LIMIT);
+
+    /* The least recent frames are kept: dump_core() calls itself up to main(). */
+    frame = core_stacktrace->threads->frames;
+    g_assert_cmpstr(frame->function_name, ==, "dump_core");
+    while (NULL != frame && 0 != g_strcmp0(frame->function_name, "main"))
+    {
+        frame = frame->next;
+    }
+    g_assert_nonnull(frame);
+
+    sr_core_stacktrace_free(core_stacktrace);
+}
+
+static void
+test_core_stacktrace_from_core_loop(void)
+{
+    struct sr_core_stacktrace *core_stacktrace;
+
+    core_stacktrace = parse_dumped_core("loop");
+    if (NULL == core_stacktrace)
+    {
+        g_test_skip("No looping stack for this architecture");
+        return;
+    }
+
+    g_assert_cmpuint(count_frames(core_stacktrace->threads), ==, CORE_STACKTRACE_FRAME_LIMIT);
+    g_assert_cmpstr(core_stacktrace->threads->frames->function_name, ==, "dump_core_looping");
+
+    sr_core_stacktrace_free(core_stacktrace);
+}
+
 int
 main(int    argc,
      char **argv)
@@ -354,6 +437,8 @@ main(int    argc,
     g_test_add_func("/stacktrace/core/to-json", test_core_stacktrace_to_json);
     g_test_add_func("/stacktrace/core/from-json", test_core_stacktrace_from_json);
     g_test_add_func("/stacktrace/core/from-gdb-limit", test_core_stacktrace_from_gdb_limit);
+    g_test_add_func("/stacktrace/core/from-core-limit", test_core_stacktrace_from_core_limit);
+    g_test_add_func("/stacktrace/core/from-core-loop", test_core_stacktrace_from_core_loop);
 
     return g_test_run();
 }

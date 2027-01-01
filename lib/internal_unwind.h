@@ -62,6 +62,13 @@ _set_error(char **error_msg, const char *fmt, ...) __sr_printf(2, 3);
  */
 #define CORE_STACKTRACE_FRAME_LIMIT 256
 
+/* Stop unwinding a thread after this many frames. Unwinding does not end by
+ * itself if the stack loops, e.g. because a frame is its own caller. An 8 MiB
+ * stack (the usual limit) cannot hold more frames than this, as each takes at
+ * least 16 bytes on common architectures.
+ */
+#define CORE_STACKTRACE_UNWIND_LIMIT (8 * 1024 * 1024 / 16)
+
 struct exe_mapping_data
 {
     uint64_t start;
