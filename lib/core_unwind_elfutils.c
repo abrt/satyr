@@ -36,9 +36,11 @@
 
 struct frame_callback_arg
 {
+    struct sr_core_thread *thread;
     struct sr_core_frame **frames_tail;
     char *error_msg;
     unsigned nframes;
+    unsigned nunwound;
 };
 
 struct thread_callback_arg
@@ -53,6 +55,19 @@ struct sr_core_stracetrace_unwind_state {
 };
 
 static const int CB_STOP_UNWIND = DWARF_CB_ABORT+1;
+
+static void
+truncate_long_thread(struct sr_core_thread *thread, struct frame_callback_arg *frame_arg)
+{
+    /* Truncate the stacktrace to CORE_STACKTRACE_FRAME_LIMIT least recent frames. */
+    while (thread->frames && frame_arg->nframes > CORE_STACKTRACE_FRAME_LIMIT)
+    {
+        struct sr_core_frame *old_frame = thread->frames;
+        thread->frames = old_frame->next;
+        sr_core_frame_free(old_frame);
+        frame_arg->nframes--;
+    }
+}
 
 static int
 frame_callback(Dwfl_Frame *frame, void *data)
@@ -82,20 +97,18 @@ frame_callback(Dwfl_Frame *frame, void *data)
     frame_arg->frames_tail = &result->next;
     frame_arg->nframes++;
 
-    return DWARF_CB_OK;
-}
+    /* Truncate while unwinding, so that memory use does not depend on the
+     * depth of the stack. */
+    truncate_long_thread(frame_arg->thread, frame_arg);
 
-static void
-truncate_long_thread(struct sr_core_thread *thread, struct frame_callback_arg *frame_arg)
-{
-    /* Truncate the stacktrace to CORE_STACKTRACE_FRAME_LIMIT least recent frames. */
-    while (thread->frames && frame_arg->nframes > CORE_STACKTRACE_FRAME_LIMIT)
+    if (++frame_arg->nunwound >= CORE_STACKTRACE_UNWIND_LIMIT)
     {
-        struct sr_core_frame *old_frame = thread->frames;
-        thread->frames = old_frame->next;
-        sr_core_frame_free(old_frame);
-        frame_arg->nframes--;
+        warn("Stopped unwinding after %u frames, the stack is probably corrupted",
+             frame_arg->nunwound);
+        return CB_STOP_UNWIND;
     }
+
+    return DWARF_CB_OK;
 }
 
 static int
@@ -114,9 +127,11 @@ unwind_thread(Dwfl_Thread *thread, void *data)
 
     struct frame_callback_arg frame_arg =
     {
+        .thread = result,
         .frames_tail = &(result->frames),
         .error_msg = NULL,
-        .nframes = 0
+        .nframes = 0,
+        .nunwound = 0
     };
 
     int ret = dwfl_thread_getframes(thread, frame_callback, &frame_arg);
@@ -141,8 +156,6 @@ unwind_thread(Dwfl_Thread *thread, void *data)
         set_error("No frames found for thread id %d", (int)result->id);
         goto abort;
     }
-
-    truncate_long_thread(result, &frame_arg);
 
     *thread_arg->threads_tail = result;
     thread_arg->threads_tail = &result->next;
@@ -336,9 +349,11 @@ sr_core_stacktrace_from_core_hook_generate(pid_t tid,
 
     struct frame_callback_arg frame_arg =
     {
+        .thread = stacktrace->threads,
         .frames_tail = &(stacktrace->threads->frames),
         .error_msg = NULL,
-        .nframes = 0
+        .nframes = 0,
+        .nunwound = 0
     };
 
     int ret = dwfl_getthread_frames(state->dwfl, tid, frame_callback, &frame_arg);
@@ -358,8 +373,6 @@ sr_core_stacktrace_from_core_hook_generate(pid_t tid,
         stacktrace = NULL;
         goto fail;
     }
-
-    truncate_long_thread(stacktrace->threads, &frame_arg);
 
     if (executable)
         stacktrace->executable = g_strdup(executable);
